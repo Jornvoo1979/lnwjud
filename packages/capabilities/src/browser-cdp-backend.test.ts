@@ -597,6 +597,9 @@ describe('BrowserCdpBackend', () => {
     const protocol = protocolStub({
       tabs: [tab('tab-a', 'A', 'https://example.com/a'), tab('tab-b', 'B', 'https://example.com/b')],
       onRequest: (tabId, method) => requests.push({ tabId, method }),
+      responseForRequest: (_id, method) => method === 'Runtime.evaluate'
+        ? { result: { result: { value: { visibility: 'visible', focused: true } } } }
+        : { result: {} },
     });
 
     const result = await new BrowserCdpBackend({ protocol }).execute({
@@ -605,8 +608,66 @@ describe('BrowserCdpBackend', () => {
       userConfirmed: true,
     });
 
-    expect(result).toEqual({ ok: true, value: { activated: true, tab_id: 'tab-b' } });
-    expect(requests).toEqual([{ tabId: 'tab-b', method: 'Page.bringToFront' }]);
+    expect(result).toEqual({ ok: true, value: { activated: true, tab_id: 'tab-b', visibility: 'visible', focused: true, visible_ready: true, foreground_verified: false, reason: null } });
+    expect(requests).toEqual([{ tabId: 'tab-b', method: 'Page.bringToFront' }, { tabId: 'tab-b', method: 'Runtime.evaluate' }]);
+  });
+
+  it.each(['hidden', 'unknown'] as const)('does not claim visible readiness when document visibility is %s', async (visibility) => {
+    const protocol = protocolStub({
+      tabs: [tab('tab-1', 'Test', 'https://example.com/')],
+      responseForRequest: (_id, method) => {
+        if (method !== 'Runtime.evaluate') return { result: {} };
+        if (visibility === 'unknown') throw new Error('Probe failed');
+        return { result: { result: { value: { visibility, focused: true } } } };
+      },
+    });
+    const result = await new BrowserCdpBackend({ protocol }).execute({
+      action: 'activate_tab', tab_id: 'tab-1', userConfirmed: true,
+    });
+    expect(result).toMatchObject({ ok: true, value: {
+      activated: true, visibility, visible_ready: false, foreground_verified: false,
+      reason: 'Tab selected; visible document not verified',
+    } });
+  });
+
+  it('checks background readiness without changing the selected tab', async () => {
+    const calls: string[] = [];
+    const protocol = protocolStub({
+      tabs: [tab('tab-1', 'Background', 'https://example.com/')],
+      onRequest: (_id, method) => calls.push(method),
+      responseForRequest: () => ({ result: { result: { value: { visibility: 'hidden', focused: false } } } }),
+    });
+    const result = await new BrowserCdpBackend({ protocol }).execute({
+      action: 'activate_tab', tab_id: 'tab-1', parameters: { readiness_mode: 'background' }, userConfirmed: true,
+    });
+    expect(result).toMatchObject({ ok: true, value: { activated: false, cdp_ready: true, visible_ready: false, readiness_mode: 'background' } });
+    expect(calls).toEqual(['Runtime.evaluate']);
+  });
+
+  it.each(['hidden', 'unknown', 'visible'] as const)('requires a verified visible document in visible mode: %s', async (visibility) => {
+    const protocol = protocolStub({
+      tabs: [tab('tab-1', 'Test', 'https://example.com/')],
+      responseForRequest: (_id, method) => {
+        if (method !== 'Runtime.evaluate') return { result: {} };
+        if (visibility === 'unknown') throw new Error('Probe failed');
+        return { result: { result: { value: { visibility, focused: false } } } };
+      },
+    });
+    const result = await new BrowserCdpBackend({ protocol }).execute({
+      action: 'activate_tab', tab_id: 'tab-1', parameters: { readiness_mode: 'visible' }, userConfirmed: true,
+    });
+    if (visibility === 'visible') expect(result).toMatchObject({ ok: true, value: { visible_ready: true, foreground_verified: false, readiness_mode: 'visible' } });
+    else expect(result).toMatchObject({ ok: false, error: { code: 'INTERNAL_ERROR', message: expect.stringContaining('BROWSER_VISIBLE_SESSION_REQUIRED') } });
+  });
+
+  it('rejects an unknown readiness mode without activating a tab', async () => {
+    const calls: string[] = [];
+    const protocol = protocolStub({ tabs: [tab('tab-1', 'Test', 'https://example.com/')], onRequest: (_id, method) => calls.push(method) });
+    const result = await new BrowserCdpBackend({ protocol }).execute({
+      action: 'activate_tab', tab_id: 'tab-1', parameters: { readiness_mode: 'invalid' }, userConfirmed: true,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    expect(calls).toEqual([]);
   });
 
   it('sets browser file inputs only from files inside the Active Project', async () => {
@@ -617,15 +678,25 @@ describe('BrowserCdpBackend', () => {
     await writeFile(file, 'fixture');
     const canonicalFile = await realpath(file);
     const requests: { readonly method: string; readonly params: Record<string, unknown> }[] = [];
-    const protocol = protocolStub({
-      tabs: [tab('tab-1', 'Upload', 'https://example.com/upload')],
-      onRequest: (_tabId, method, params) => requests.push({ method, params }),
-      responseForRequest: (_tabId, method) => {
-        if (method === 'DOM.getDocument') return { result: { root: { nodeId: 1 } } };
-        if (method === 'DOM.querySelector') return { result: { nodeId: 7 } };
-        return { result: {} };
+    let opened = 0;
+    let closed = 0;
+    const protocol: BrowserCdpProtocol = {
+      ...protocolStub({ tabs: [tab('tab-1', 'Upload', 'https://example.com/upload')] }),
+      async request() { throw new Error('Upload must not use a separate CDP connection'); },
+      async openEventChannel(tabId) {
+        expect(tabId).toBe('tab-1');
+        opened++;
+        return {
+          async request(method, params) {
+            requests.push({ method, params });
+            if (method === 'Runtime.evaluate') return { result: { subtype: 'node', objectId: 'session-owned-node' } };
+            if (method === 'DOM.setFileInputFiles') return {};
+            throw new Error('Unexpected method');
+          },
+          async close() { closed++; },
+        };
       },
-    });
+    };
 
     try {
       const result = await new BrowserCdpBackend({ protocol }).execute({
@@ -637,8 +708,55 @@ describe('BrowserCdpBackend', () => {
       });
 
       expect(result).toEqual({ ok: true, value: { files_set: true, tab_id: 'tab-1', file_count: 1 } });
-      expect(requests.map((request) => request.method)).toEqual(['DOM.getDocument', 'DOM.querySelector', 'DOM.setFileInputFiles']);
-      expect(requests[2]?.params).toMatchObject({ nodeId: 7, files: [canonicalFile] });
+      expect(opened).toBe(1);
+      expect(closed).toBe(1);
+      expect(requests.map((request) => request.method)).toEqual(['Runtime.evaluate', 'DOM.setFileInputFiles']);
+      expect(requests[0]?.params.expression).toContain('HTMLInputElement');
+      expect(requests[1]?.params).toEqual({ objectId: 'session-owned-node', files: [canonicalFile] });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { name: 'missing file input', evaluation: { result: { subtype: 'null', value: null } }, failUpload: false, expected: 'INVALID_INPUT', uploadCalls: 0 },
+    { name: 'evaluation exception', evaluation: { result: {}, exceptionDetails: {} }, failUpload: false, expected: 'INVALID_INPUT', uploadCalls: 0 },
+    { name: 'non-node handle', evaluation: { result: { subtype: 'array', objectId: 'wrong' } }, failUpload: false, expected: 'INVALID_INPUT', uploadCalls: 0 },
+    { name: 'CDP upload rejection', evaluation: { result: { subtype: 'node', objectId: 'valid-node' } }, failUpload: true, expected: 'INTERNAL_ERROR', uploadCalls: 1 },
+  ])('fails closed and closes channel on $name', async ({ evaluation, failUpload, expected, uploadCalls }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-browser-upload-error-'));
+    const file = path.join(root, 'fixture.txt');
+    await writeFile(file, 'fixture');
+    let uploads = 0;
+    let closed = 0;
+    const protocol: BrowserCdpProtocol = {
+      ...protocolStub({ tabs: [tab('tab-1', 'Upload', 'https://example.com/upload')] }),
+      async request() { throw new Error('Unexpected separate connection'); },
+      async openEventChannel() {
+        return {
+          async request(method) {
+            if (method === 'Runtime.evaluate') return evaluation;
+            if (method === 'DOM.setFileInputFiles') {
+              uploads++;
+              if (failUpload) throw new Error('CDP rejected upload');
+              return {};
+            }
+            throw new Error('Unexpected method');
+          },
+          async close() { closed++; },
+        };
+      },
+    };
+    try {
+      const result = await new BrowserCdpBackend({ protocol }).execute({
+        action: 'set_files', tab_id: 'tab-1',
+        parameters: { selector: 'input[type=file]', files: [file] },
+        metadata: { [CAPABILITY_ACTIVE_WORKSPACE_ROOT_METADATA_KEY]: root },
+        userConfirmed: true,
+      });
+      expect(result).toMatchObject({ ok: false, error: { code: expected } });
+      expect(uploads).toBe(uploadCalls);
+      expect(closed).toBe(1);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -155,8 +155,31 @@ export class BrowserCdpBackend implements CapabilityBackend {
       case 'list_tabs': return ok({ tabs: await this.protocol.listTabs(signal) });
       case 'new_tab': return ok(await this.protocol.newTab(readString(parameters, 'url') ?? 'about:blank', signal));
       case 'activate_tab': return this.withTab(request, action, async (tab) => {
-        await this.protocol.request(tab.id, 'Page.bringToFront', {}, signal);
-        return ok({ activated: true, tab_id: tab.id });
+        const mode = parameters.readiness_mode;
+        if (mode !== undefined && mode !== 'background' && mode !== 'visible') {
+          return err(appError('INVALID_INPUT', 'readiness_mode must be background or visible'));
+        }
+        if (mode !== 'background') await this.protocol.request(tab.id, 'Page.bringToFront', {}, signal);
+        const observed = await this.evaluateProtocol(tab.id, 'Runtime.evaluate', {
+          expression: '({visibility:document.visibilityState,focused:document.hasFocus()})',
+          returnByValue: true,
+        }, signal);
+        const state = observed.ok && observed.value !== null && typeof observed.value === 'object'
+          ? observed.value as Record<string, unknown> : {};
+        const visibility = state.visibility === 'visible' || state.visibility === 'hidden' ? state.visibility : 'unknown';
+        const focused = typeof state.focused === 'boolean' ? state.focused : null;
+        if (mode === 'visible' && visibility !== 'visible') {
+          return err(appError('INTERNAL_ERROR', 'BROWSER_VISIBLE_SESSION_REQUIRED: select the existing managed browser window and keep the target tab visible', true));
+        }
+        if (mode === 'background') {
+          if (visibility === 'unknown') return err(appError('INTERNAL_ERROR', 'BROWSER_DOCUMENT_READINESS_UNVERIFIED', true));
+          return ok({ activated: false, tab_id: tab.id, visibility, focused, foreground_verified: false,
+            visible_ready: visibility === 'visible', cdp_ready: true, readiness_mode: mode, reason: null });
+        }
+        return ok({ activated: true, tab_id: tab.id, visibility, focused,
+          foreground_verified: false, visible_ready: visibility === 'visible',
+          reason: visibility === 'visible' ? null : 'Tab selected; visible document not verified',
+          ...(mode === 'visible' ? { cdp_ready: true, readiness_mode: mode } : {}) });
       }, signal);
       case 'set_files': return this.withTab(request, action, async (tab) => this.setFilesProtocol(tab.id, parameters, request.activeWorkspaceRoot, authorization, signal), signal);
       case 'close_tab': return this.withTab(request, action, async (tab) => ok(await this.protocol.closeTab(tab.id, signal)), signal);
@@ -205,17 +228,30 @@ export class BrowserCdpBackend implements CapabilityBackend {
       canonicalFiles.push(canonical);
     }
 
+    // CDP object handles belong to a single inspector connection.
+    // Keep resolution and upload on the same authorized, pinned tab channel.
+    if (this.protocol.openEventChannel === undefined) {
+      return err(appError('INTERNAL_ERROR', 'Browser CDP upload requires a persistent channel', true));
+    }
     try {
-      const documentResponse = await this.protocol.request(tabId, 'DOM.getDocument', {}, signal);
-      const rootNodeId = readProtocolNodeId(documentResponse, 'root');
-      if (rootNodeId === undefined) return err(appError('INTERNAL_ERROR', 'Browser DOM document response was invalid', true));
-      const queryResponse = await this.protocol.request(tabId, 'DOM.querySelector', { nodeId: rootNodeId, selector }, signal);
-      const nodeId = readProtocolNumber(queryResponse, 'nodeId');
-      if (nodeId === undefined || nodeId <= 0) return err(appError('INVALID_INPUT', 'Browser file input selector did not match an element'));
-      await this.protocol.request(tabId, 'DOM.setFileInputFiles', { files: canonicalFiles, nodeId }, signal);
-      return ok({ files_set: true, tab_id: tabId, file_count: canonicalFiles.length });
+      const channel = await this.protocol.openEventChannel(tabId, () => undefined, () => undefined, signal);
+      try {
+        const expression = `(() => { const matches = document.querySelectorAll(${JSON.stringify(selector)}); const el = matches[0]; return matches.length === 1 && el instanceof HTMLInputElement && el.type === 'file' && !el.disabled && (${canonicalFiles.length} === 1 || el.multiple) ? el : null; })()`;
+        const response = await channel.request('Runtime.evaluate', { expression, returnByValue: false, awaitPromise: false }, signal);
+        if (!isRecord(response) || response.exceptionDetails !== undefined || !isRecord(response.result)) {
+          return err(appError('INVALID_INPUT', 'Browser file input selector could not be evaluated'));
+        }
+        const objectId = response.result.objectId;
+        if (typeof objectId !== 'string' || objectId.length === 0 || response.result.subtype !== 'node') {
+          return err(appError('INVALID_INPUT', 'Browser file input must match exactly one enabled file input with compatible multiplicity'));
+        }
+        await channel.request('DOM.setFileInputFiles', { files: canonicalFiles, objectId }, signal);
+        return ok({ files_set: true, tab_id: tabId, file_count: canonicalFiles.length });
+      } finally {
+        await channel.close();
+      }
     } catch {
-      return err(appError('INTERNAL_ERROR', 'Browser CDP file upload failed', true));
+      return err(appError('INTERNAL_ERROR', 'Browser CDP file upload failed; verify attachment before retrying', true));
     }
   }
 
@@ -502,18 +538,6 @@ function readStringArray(value: Record<string, unknown>, key: string): string[] 
   if (!Array.isArray(result) || result.length < 1 || result.length > 32) return undefined;
   const files = result.map((entry) => typeof entry === 'string' ? entry.trim() : '');
   return files.every((entry) => entry.length > 0 && entry.length <= 4096) ? files : undefined;
-}
-
-function readProtocolNumber(response: unknown, key: string): number | undefined {
-  if (!isRecord(response) || !isRecord(response.result)) return undefined;
-  const value = response.result[key];
-  return typeof value === 'number' && Number.isInteger(value) ? value : undefined;
-}
-
-function readProtocolNodeId(response: unknown, key: string): number | undefined {
-  if (!isRecord(response) || !isRecord(response.result) || !isRecord(response.result[key])) return undefined;
-  const nodeId = response.result[key].nodeId;
-  return typeof nodeId === 'number' && Number.isInteger(nodeId) ? nodeId : undefined;
 }
 
 async function canonicalDirectory(value: string): Promise<string | null> {

@@ -1,0 +1,74 @@
+name: Cross-release source validation
+on:
+  push:
+    branches: [maintenance-validation]
+permissions:
+  contents: read
+concurrency:
+  group: maintenance-validation-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  windows-validation:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10.15.0
+          run_install: false
+      - name: Verify reusable source patch
+        shell: pwsh
+        run: |
+          node --test maintenance/cross-release/check-upstream.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $base = (Get-Content maintenance/cross-release/manifest.json -Raw | ConvertFrom-Json).comparisonTarget
+          node maintenance/cross-release/check-upstream.mjs . $base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git apply --reverse --check maintenance/cross-release/runtime-fixes.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Generate candidate integrity
+        run: node apps/desktop/scripts/write-capability-integrity.mjs
+      - name: Prepare trusted containment runtime
+        run: pnpm prepare:containment
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Targeted non-live regression tests
+        run: >-
+          pnpm exec vitest run --fileParallelism=false
+          packages/capabilities/src/browser-cdp-backend.test.ts
+          packages/mcp-server/src/tool-registry.test.ts
+          packages/mcp-server/src/workspace-writer-lease-registry.test.ts
+          packages/capabilities/src/windows-bridge-integrity.test.ts
+          packages/capabilities/src/windows-native-backend.test.ts
+          packages/capabilities/src/native-host-protocol.test.ts
+          packages/capabilities/src/shared-managed-writer-admission.test.ts
+          packages/capabilities/src/workspace-writer-admission-recovery.test.ts
+          packages/process/src/windows-native-authority-service.test.ts
+          packages/process/src/windows-native-attempt.test.ts
+          packages/process/src/windows-native-rpc-failure.test.ts
+      - name: Release gate
+        run: pnpm test:release-gate
+      - name: Provision matching service on disposable Windows runner
+        shell: pwsh
+        run: ./scripts/prepare-windows-containment-ci.ps1
+      - name: Fresh fixture native authority checks
+        run: >-
+          pnpm exec vitest run --fileParallelism=false
+          packages/process/src/windows-native-authority.test.ts
+          -t 'attests cancellation received before dispatch without publishing a started acknowledgement|pins the executable and ancestors before hashing until authenticated start|preserves Unicode, empty and quoted argv|verifies restart identity and ignores forged caller-file receipts|an authenticated prelaunch abort wins permanently over later connect'
+      - name: Record scope of validation
+        shell: pwsh
+        run: |
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value 'Fresh independent fixtures only. No deployment or official release. Prior unverified native attempts remain unresolved; the previously unknown abort/dispatch case and multi-session acceptance are not rerun.'

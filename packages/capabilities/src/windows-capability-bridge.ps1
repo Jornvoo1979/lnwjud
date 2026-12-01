@@ -262,13 +262,12 @@ function Invoke-WindowAction {
       $hwnd = [IntPtr]([int64]$window.hwnd)
       if ([bool]$window.minimized) { [void][LnwjudNative]::ShowWindow($hwnd, 9); Start-Sleep -Milliseconds 40 }
       $requested = [LnwjudNative]::SetForegroundWindow($hwnd)
-      Start-Sleep -Milliseconds 40
-      $activated = ([LnwjudNative]::GetForegroundWindow().ToInt64() -eq $hwnd.ToInt64())
-      if (-not $activated -and $requested) {
-        Start-Sleep -Milliseconds 40
-        [void][LnwjudNative]::SetForegroundWindow($hwnd)
-        $activated = ([LnwjudNative]::GetForegroundWindow().ToInt64() -eq $hwnd.ToInt64())
+      $activated = $false
+      for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        if ([LnwjudNative]::GetForegroundWindow().ToInt64() -eq $hwnd.ToInt64()) { $activated = $true; break }
+        Start-Sleep -Milliseconds 100
       }
+      $activated = ([LnwjudNative]::GetForegroundWindow().ToInt64() -eq $hwnd.ToInt64())
       $reason = if ($activated) { $null } else { 'Windows did not grant foreground activation' }
       return [ordered]@{ activated = $activated; requested = [bool]$requested; window = $window; reason = $reason }
     }

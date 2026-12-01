@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "scope": "Reusable local runtime maintenance",
+  "sourceBase": "e23e5dd76724a60f376b15ecb7d5d373607a7365",
+  "comparisonTarget": "85264496cfdbb878d2db5fbb68f3552d7aa2f2e7",
+  "patch": "runtime-fixes.patch",
+  "files": [
+    "packages/capabilities/src/browser-cdp-backend.test.ts",
+    "packages/capabilities/src/browser-cdp-backend.ts",
+    "packages/capabilities/src/browser-debug-stream.integration.test.ts",
+    "packages/capabilities/src/windows-capability-bridge.ps1",
+    "packages/mcp-server/src/tool-registry.test.ts",
+    "packages/mcp-server/src/tool-registry.ts",
+    "packages/mcp-server/src/tools/capability-tools.ts",
+    "packages/mcp-server/src/tools/workspace-tools.ts",
+    "packages/mcp-server/src/workspace-writer-lease-registry.test.ts"
+  ],
+  "excludes": [
+    "generated integrity files (regenerate through official build)",
+    "downloaded executable",
+    "temporary live diagnostic"
+  ],
+  "status": "validation_required"
+}

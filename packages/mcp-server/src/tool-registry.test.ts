@@ -27,6 +27,35 @@ afterEach(() => {
 });
 
 describe('MCP tool registry', () => {
+  it('reports the actual active workspace on a native window writer conflict and rejects foreign proofs', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'lnwjud-window-writer-scope-'));
+    try {
+      const lease = new SqliteWorkspaceWriterLease(path.join(root, 'leases.sqlite'));
+      const execute = vi.fn(async () => ok({ restored: true }));
+      const registry = new ToolRegistry({ workspaceWriterLease: lease, capabilities: { execute } }, actor, {
+        sessionId: 'window-session',
+        profileProvider: () => permissionProfiles.full,
+        authorizationModeProvider: () => 'full_bypass',
+        activeWorkspaceScopeProvider: async () => ({ workspaceId: 'workspace-a', rootPath: root }),
+      });
+      const a = await lease.acquire('workspace-a', actor.clientId, 'window-session', 120);
+      const b = await lease.acquire('workspace-b', actor.clientId, 'window-session', 120);
+      expect(a.ok && b.ok).toBe(true);
+      if (!a.ok || !b.ok) return;
+      const input = { operation: 'restore', parameters: { hwnd: 123 }, userConfirmed: true };
+      const denied = await registry.invoke('window', { ...input, writerLease: b.value });
+      expect(denied).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT', message: expect.stringContaining('workspaceId: workspace-a') } } });
+      expect(execute).not.toHaveBeenCalled();
+      expect(JSON.stringify(denied)).not.toContain(b.value.leaseToken);
+      expect((await registry.invoke('window', { ...input, writerLease: a.value })).isError).not.toBe(true);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(await lease.release('workspace-a', actor.clientId, 'window-session', a.value)).toMatchObject({ ok: true });
+      expect(await lease.release('workspace-b', actor.clientId, 'window-session', b.value)).toMatchObject({ ok: true });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it('prevents lease takeover while a previously unleased MCP mutation remains in flight', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'lnwjud-mcp-unleased-race-'));
     try {

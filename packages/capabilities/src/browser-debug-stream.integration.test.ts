@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { createProcessTreeTerminator } from '@lnwjud/process';
 import { BrowserCdpBackend, type BrowserCdpEventChannel } from './browser-cdp-backend.js';
 import { NodeBrowserCdpProtocol } from './browser-cdp-protocol.js';
-import { CAPABILITY_TASK_OWNER_METADATA_KEY } from './task-ownership.js';
+import { CAPABILITY_ACTIVE_WORKSPACE_ROOT_METADATA_KEY, CAPABILITY_TASK_OWNER_METADATA_KEY } from './task-ownership.js';
 
 const executable = process.env.LNWJUD_REAL_BROWSER_TEST_EXECUTABLE;
 
@@ -115,6 +115,63 @@ describe('installed browser retained observations', () => {
     }
     if (cleanupFailures.length > 0) throw new AggregateError(primaryFailure === null ? cleanupFailures : [primaryFailure, ...cleanupFailures], `Real browser fixture cleanup failed after ${phase}`);
     if (primaryFailure !== null) throw primaryFailure;
+  }, 45_000);
+});
+
+
+describe('real browser file-input session regression', () => {
+  const uploadExecutable = executable ?? (process.platform === 'win32' ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' : undefined);
+  it.skipIf(uploadExecutable === undefined)('attaches exactly two fixture files to a hidden input on the intended isolated tab', async () => {
+    if (uploadExecutable === undefined) throw new Error('Browser executable is required');
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-upload-proof-'));
+    const profile = path.join(root, 'profile');
+    const files = [path.join(root, 'fixture-a.txt'), path.join(root, 'fixture-b.txt')];
+    await mkdir(profile);
+    await Promise.all([writeFile(files[0]!, 'fixture-alpha'), writeFile(files[1]!, 'fixture-beta')]);
+    const http = createServer((_request, response) => {
+      response.setHeader('content-type', 'text/html;charset=utf-8');
+      response.end('<!doctype html><title>Local upload fixture</title><input id="photos" type="file" multiple hidden><input id="single" type="file"><input class="duplicate" type="file"><input class="duplicate" type="file">');
+    });
+    const httpPort = await listen(http);
+    const probe = createServer();
+    const cdpPort = await listen(probe);
+    await closeServer(probe);
+    const browser = spawn(uploadExecutable, ['--headless=new', '--enable-automation', '--disable-background-networking', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, `--remote-debugging-port=${cdpPort}`, 'about:blank'], { shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: 'ignore' });
+    const protocol = new NodeBrowserCdpProtocol({ port: cdpPort, chromeExecutable: uploadExecutable });
+    const backend = new BrowserCdpBackend({ protocol });
+    let attestedTabId: string | null = null;
+    try {
+      await until(async () => (await protocol.status()).ready);
+      const first = await protocol.newTab(`http://127.0.0.1:${httpPort}/a`);
+      const identity = await protocol.request(first.id, 'Browser.getBrowserCommandLine', {});
+      if (!isRecord(identity) || !isRecord(identity.result) || !Array.isArray(identity.result.arguments)
+        || !identity.result.arguments.includes(`--user-data-dir=${profile}`) || !identity.result.arguments.includes(`--remote-debugging-port=${cdpPort}`)) throw new Error('Fixture browser identity not attested');
+      attestedTabId = first.id;
+      const second = await protocol.newTab(`http://127.0.0.1:${httpPort}/b`);
+      for (const tab of [first, second]) {
+        await until(async () => {
+          const value = await protocol.request(tab.id, 'Runtime.evaluate', { expression: "Boolean(document.querySelector('#photos'))", returnByValue: true });
+          return isRecord(value) && isRecord(value.result) && isRecord(value.result.result) && value.result.result.value === true;
+        });
+      }
+      const upload = (selector: string) => backend.execute({ action: 'set_files', tab_id: first.id, parameters: { selector, files }, metadata: { [CAPABILITY_ACTIVE_WORKSPACE_ROOT_METADATA_KEY]: root }, userConfirmed: true });
+      for (const selector of ['#missing', '#single', '.duplicate']) expect(await upload(selector)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+      expect(await upload('#photos')).toMatchObject({ ok: true, value: { files_set: true, tab_id: first.id, file_count: 2 } });
+      const inspect = (tabId: string) => protocol.request(tabId, 'Runtime.evaluate', {
+        expression: "Promise.all(Array.from(document.querySelector('#photos').files, async f => ({name:f.name,content:await f.text()})))",
+        returnByValue: true, awaitPromise: true,
+      });
+      expect(await inspect(first.id)).toMatchObject({ result: { result: { value: [{ name: 'fixture-a.txt', content: 'fixture-alpha' }, { name: 'fixture-b.txt', content: 'fixture-beta' }] } } });
+      expect(await inspect(second.id)).toMatchObject({ result: { result: { value: [] } } });
+    } finally {
+      try {
+        await backend.close();
+      } finally {
+        try { await stopBrowser(browser, protocol, attestedTabId); }
+        finally { await closeServer(http); }
+      }
+      await rm(root, { recursive: true, force: true });
+    }
   }, 45_000);
 });
 

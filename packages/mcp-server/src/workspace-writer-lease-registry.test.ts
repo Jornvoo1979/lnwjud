@@ -52,7 +52,7 @@ async function fixture(): Promise<{
 describe('workspace writer lease control through the registry', () => {
   it('releases a freshly acquired proof through the control handler', async () => {
     const f = await fixture();
-    expect((await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).isError).not.toBe(true);
+    expect(await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).toMatchObject({ structuredContent: { released: true, workspaceId: 'workspace-a', generation: f.proof.generation } });
     expect(await measure('inspect', () => f.lease.inspect('workspace-a'))).toMatchObject({ ok: true, value: { state: 'unleased' } });
     expect(JSON.stringify(f.recorded)).not.toContain(f.proof.leaseToken);
   });
@@ -65,7 +65,7 @@ describe('workspace writer lease control through the registry', () => {
     const expiresAt = renewed.structuredContent?.expiresAt as string;
     expect(Date.parse(expiresAt)).toBeGreaterThan(Date.parse(f.proof.expiresAt));
     expect(await measure('inspect-active', () => f.lease.inspect('workspace-a'))).toMatchObject({ ok: true, value: { state: 'active', expiresAt, activeCalls: 0 } });
-    expect((await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).isError).not.toBe(true);
+    expect(await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).toMatchObject({ structuredContent: { released: true, workspaceId: 'workspace-a', generation: f.proof.generation } });
     expect(await measure('inspect-unleased', () => f.lease.inspect('workspace-a'))).toMatchObject({ ok: true, value: { state: 'unleased', activeCalls: 0 } });
     expect(JSON.stringify(f.recorded)).not.toContain(f.proof.leaseToken);
   });

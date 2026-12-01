@@ -700,8 +700,11 @@ export class ToolRegistry {
           writerLease,
         );
         if (!admitted.ok) {
-          await this.activity.end(callId, admitted.error.code, Date.now() - started, admitted.error.message);
-          return mapError(admitted.error);
+          const error = admitted.error.code === 'CONFLICT'
+            ? appError('CONFLICT', `${admitted.error.message} (workspaceId: ${mutationFenceWorkspaceId}). Use the lease for this workspace; do not reuse a proof from another workspace.`, admitted.error.recoverable)
+            : admitted.error;
+          await this.activity.end(callId, error.code, Date.now() - started, error.message);
+          return mapError(error);
         }
         workspaceWriterLeaseEnd = admitted.value.required
           ? startWorkspaceWriterLeaseHeartbeat(

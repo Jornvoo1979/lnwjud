@@ -1,0 +1,11 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { parsePatch, inspectContext } from './check-upstream.mjs';
+const patch = 'diff --git a/a.ts b/a.ts\nindex 0000000..1111111 100644\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,3 @@\n first\n-old\n+new\n last\n';
+test('accepts a unique unchanged hunk at an offset',()=>assert.deepEqual(inspectContext('inserted\nfirst\nold\nlast\n',parsePatch(patch)[0].hunks),[]));
+test('rejects a changed original hunk',()=>assert.equal(inspectContext('first\nchanged\nlast\n',parsePatch(patch)[0].hunks)[0].matches,0));
+test('rejects ambiguous hunk context',()=>assert.equal(inspectContext('first\nold\nlast\nfirst\nold\nlast\n',parsePatch(patch)[0].hunks)[0].matches,2));
+test('accepts CRLF source',()=>assert.deepEqual(inspectContext('first\r\nold\r\nlast\r\n',parsePatch(patch)[0].hunks),[]));
+test('rejects traversal and malformed hunk counts',()=>{assert.throws(()=>parsePatch(patch.replaceAll('a.ts','../a.ts')));assert.throws(()=>parsePatch(patch.replace('-1,3','-1,4')));});
+test('bundled patch matches the reviewed allowlist',()=>{const m=JSON.parse(readFileSync(new URL('manifest.json',import.meta.url),'utf8'));const files=parsePatch(readFileSync(new URL('runtime-fixes.patch',import.meta.url),'utf8'));assert.deepEqual(files.map(f=>f.file).sort(),[...m.files].sort());assert.equal(files.reduce((n,f)=>n+f.hunks.length,0),16);});

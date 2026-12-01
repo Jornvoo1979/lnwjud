@@ -1,0 +1,483 @@
+diff --git a/packages/capabilities/src/browser-cdp-backend.test.ts b/packages/capabilities/src/browser-cdp-backend.test.ts
+index 09faa3b0..5746c1da 100644
+--- a/packages/capabilities/src/browser-cdp-backend.test.ts
++++ b/packages/capabilities/src/browser-cdp-backend.test.ts
+@@ -597,6 +597,9 @@ describe('BrowserCdpBackend', () => {
+     const protocol = protocolStub({
+       tabs: [tab('tab-a', 'A', 'https://example.com/a'), tab('tab-b', 'B', 'https://example.com/b')],
+       onRequest: (tabId, method) => requests.push({ tabId, method }),
++      responseForRequest: (_id, method) => method === 'Runtime.evaluate'
++        ? { result: { result: { value: { visibility: 'visible', focused: true } } } }
++        : { result: {} },
+     });
+ 
+     const result = await new BrowserCdpBackend({ protocol }).execute({
+@@ -605,8 +608,66 @@ describe('BrowserCdpBackend', () => {
+       userConfirmed: true,
+     });
+ 
+-    expect(result).toEqual({ ok: true, value: { activated: true, tab_id: 'tab-b' } });
+-    expect(requests).toEqual([{ tabId: 'tab-b', method: 'Page.bringToFront' }]);
++    expect(result).toEqual({ ok: true, value: { activated: true, tab_id: 'tab-b', visibility: 'visible', focused: true, visible_ready: true, foreground_verified: false, reason: null } });
++    expect(requests).toEqual([{ tabId: 'tab-b', method: 'Page.bringToFront' }, { tabId: 'tab-b', method: 'Runtime.evaluate' }]);
++  });
++
++  it.each(['hidden', 'unknown'] as const)('does not claim visible readiness when document visibility is %s', async (visibility) => {
++    const protocol = protocolStub({
++      tabs: [tab('tab-1', 'Test', 'https://example.com/')],
++      responseForRequest: (_id, method) => {
++        if (method !== 'Runtime.evaluate') return { result: {} };
++        if (visibility === 'unknown') throw new Error('Probe failed');
++        return { result: { result: { value: { visibility, focused: true } } } };
++      },
++    });
++    const result = await new BrowserCdpBackend({ protocol }).execute({
++      action: 'activate_tab', tab_id: 'tab-1', userConfirmed: true,
++    });
++    expect(result).toMatchObject({ ok: true, value: {
++      activated: true, visibility, visible_ready: false, foreground_verified: false,
++      reason: 'Tab selected; visible document not verified',
++    } });
++  });
++
++  it('checks background readiness without changing the selected tab', async () => {
++    const calls: string[] = [];
++    const protocol = protocolStub({
++      tabs: [tab('tab-1', 'Background', 'https://example.com/')],
++      onRequest: (_id, method) => calls.push(method),
++      responseForRequest: () => ({ result: { result: { value: { visibility: 'hidden', focused: false } } } }),
++    });
++    const result = await new BrowserCdpBackend({ protocol }).execute({
++      action: 'activate_tab', tab_id: 'tab-1', parameters: { readiness_mode: 'background' }, userConfirmed: true,
++    });
++    expect(result).toMatchObject({ ok: true, value: { activated: false, cdp_ready: true, visible_ready: false, readiness_mode: 'background' } });
++    expect(calls).toEqual(['Runtime.evaluate']);
++  });
++
++  it.each(['hidden', 'unknown', 'visible'] as const)('requires a verified visible document in visible mode: %s', async (visibility) => {
++    const protocol = protocolStub({
++      tabs: [tab('tab-1', 'Test', 'https://example.com/')],
++      responseForRequest: (_id, method) => {
++        if (method !== 'Runtime.evaluate') return { result: {} };
++        if (visibility === 'unknown') throw new Error('Probe failed');
++        return { result: { result: { value: { visibility, focused: false } } } };
++      },
++    });
++    const result = await new BrowserCdpBackend({ protocol }).execute({
++      action: 'activate_tab', tab_id: 'tab-1', parameters: { readiness_mode: 'visible' }, userConfirmed: true,
++    });
++    if (visibility === 'visible') expect(result).toMatchObject({ ok: true, value: { visible_ready: true, foreground_verified: false, readiness_mode: 'visible' } });
++    else expect(result).toMatchObject({ ok: false, error: { code: 'INTERNAL_ERROR', message: expect.stringContaining('BROWSER_VISIBLE_SESSION_REQUIRED') } });
++  });
++
++  it('rejects an unknown readiness mode without activating a tab', async () => {
++    const calls: string[] = [];
++    const protocol = protocolStub({ tabs: [tab('tab-1', 'Test', 'https://example.com/')], onRequest: (_id, method) => calls.push(method) });
++    const result = await new BrowserCdpBackend({ protocol }).execute({
++      action: 'activate_tab', tab_id: 'tab-1', parameters: { readiness_mode: 'invalid' }, userConfirmed: true,
++    });
++    expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
++    expect(calls).toEqual([]);
+   });
+ 
+   it('sets browser file inputs only from files inside the Active Project', async () => {
+@@ -617,15 +678,25 @@ describe('BrowserCdpBackend', () => {
+     await writeFile(file, 'fixture');
+     const canonicalFile = await realpath(file);
+     const requests: { readonly method: string; readonly params: Record<string, unknown> }[] = [];
+-    const protocol = protocolStub({
+-      tabs: [tab('tab-1', 'Upload', 'https://example.com/upload')],
+-      onRequest: (_tabId, method, params) => requests.push({ method, params }),
+-      responseForRequest: (_tabId, method) => {
+-        if (method === 'DOM.getDocument') return { result: { root: { nodeId: 1 } } };
+-        if (method === 'DOM.querySelector') return { result: { nodeId: 7 } };
+-        return { result: {} };
++    let opened = 0;
++    let closed = 0;
++    const protocol: BrowserCdpProtocol = {
++      ...protocolStub({ tabs: [tab('tab-1', 'Upload', 'https://example.com/upload')] }),
++      async request() { throw new Error('Upload must not use a separate CDP connection'); },
++      async openEventChannel(tabId) {
++        expect(tabId).toBe('tab-1');
++        opened++;
++        return {
++          async request(method, params) {
++            requests.push({ method, params });
++            if (method === 'Runtime.evaluate') return { result: { subtype: 'node', objectId: 'session-owned-node' } };
++            if (method === 'DOM.setFileInputFiles') return {};
++            throw new Error('Unexpected method');
++          },
++          async close() { closed++; },
++        };
+       },
+-    });
++    };
+ 
+     try {
+       const result = await new BrowserCdpBackend({ protocol }).execute({
+@@ -637,8 +708,55 @@ describe('BrowserCdpBackend', () => {
+       });
+ 
+       expect(result).toEqual({ ok: true, value: { files_set: true, tab_id: 'tab-1', file_count: 1 } });
+-      expect(requests.map((request) => request.method)).toEqual(['DOM.getDocument', 'DOM.querySelector', 'DOM.setFileInputFiles']);
+-      expect(requests[2]?.params).toMatchObject({ nodeId: 7, files: [canonicalFile] });
++      expect(opened).toBe(1);
++      expect(closed).toBe(1);
++      expect(requests.map((request) => request.method)).toEqual(['Runtime.evaluate', 'DOM.setFileInputFiles']);
++      expect(requests[0]?.params.expression).toContain('HTMLInputElement');
++      expect(requests[1]?.params).toEqual({ objectId: 'session-owned-node', files: [canonicalFile] });
++    } finally {
++      await rm(root, { recursive: true, force: true });
++    }
++  });
++
++  it.each([
++    { name: 'missing file input', evaluation: { result: { subtype: 'null', value: null } }, failUpload: false, expected: 'INVALID_INPUT', uploadCalls: 0 },
++    { name: 'evaluation exception', evaluation: { result: {}, exceptionDetails: {} }, failUpload: false, expected: 'INVALID_INPUT', uploadCalls: 0 },
++    { name: 'non-node handle', evaluation: { result: { subtype: 'array', objectId: 'wrong' } }, failUpload: false, expected: 'INVALID_INPUT', uploadCalls: 0 },
++    { name: 'CDP upload rejection', evaluation: { result: { subtype: 'node', objectId: 'valid-node' } }, failUpload: true, expected: 'INTERNAL_ERROR', uploadCalls: 1 },
++  ])('fails closed and closes channel on $name', async ({ evaluation, failUpload, expected, uploadCalls }) => {
++    const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-browser-upload-error-'));
++    const file = path.join(root, 'fixture.txt');
++    await writeFile(file, 'fixture');
++    let uploads = 0;
++    let closed = 0;
++    const protocol: BrowserCdpProtocol = {
++      ...protocolStub({ tabs: [tab('tab-1', 'Upload', 'https://example.com/upload')] }),
++      async request() { throw new Error('Unexpected separate connection'); },
++      async openEventChannel() {
++        return {
++          async request(method) {
++            if (method === 'Runtime.evaluate') return evaluation;
++            if (method === 'DOM.setFileInputFiles') {
++              uploads++;
++              if (failUpload) throw new Error('CDP rejected upload');
++              return {};
++            }
++            throw new Error('Unexpected method');
++          },
++          async close() { closed++; },
++        };
++      },
++    };
++    try {
++      const result = await new BrowserCdpBackend({ protocol }).execute({
++        action: 'set_files', tab_id: 'tab-1',
++        parameters: { selector: 'input[type=file]', files: [file] },
++        metadata: { [CAPABILITY_ACTIVE_WORKSPACE_ROOT_METADATA_KEY]: root },
++        userConfirmed: true,
++      });
++      expect(result).toMatchObject({ ok: false, error: { code: expected } });
++      expect(uploads).toBe(uploadCalls);
++      expect(closed).toBe(1);
+     } finally {
+       await rm(root, { recursive: true, force: true });
+     }
+diff --git a/packages/capabilities/src/browser-cdp-backend.ts b/packages/capabilities/src/browser-cdp-backend.ts
+index b400191e..deef89a8 100644
+--- a/packages/capabilities/src/browser-cdp-backend.ts
++++ b/packages/capabilities/src/browser-cdp-backend.ts
+@@ -155,8 +155,31 @@ export class BrowserCdpBackend implements CapabilityBackend {
+       case 'list_tabs': return ok({ tabs: await this.protocol.listTabs(signal) });
+       case 'new_tab': return ok(await this.protocol.newTab(readString(parameters, 'url') ?? 'about:blank', signal));
+       case 'activate_tab': return this.withTab(request, action, async (tab) => {
+-        await this.protocol.request(tab.id, 'Page.bringToFront', {}, signal);
+-        return ok({ activated: true, tab_id: tab.id });
++        const mode = parameters.readiness_mode;
++        if (mode !== undefined && mode !== 'background' && mode !== 'visible') {
++          return err(appError('INVALID_INPUT', 'readiness_mode must be background or visible'));
++        }
++        if (mode !== 'background') await this.protocol.request(tab.id, 'Page.bringToFront', {}, signal);
++        const observed = await this.evaluateProtocol(tab.id, 'Runtime.evaluate', {
++          expression: '({visibility:document.visibilityState,focused:document.hasFocus()})',
++          returnByValue: true,
++        }, signal);
++        const state = observed.ok && observed.value !== null && typeof observed.value === 'object'
++          ? observed.value as Record<string, unknown> : {};
++        const visibility = state.visibility === 'visible' || state.visibility === 'hidden' ? state.visibility : 'unknown';
++        const focused = typeof state.focused === 'boolean' ? state.focused : null;
++        if (mode === 'visible' && visibility !== 'visible') {
++          return err(appError('INTERNAL_ERROR', 'BROWSER_VISIBLE_SESSION_REQUIRED: select the existing managed browser window and keep the target tab visible', true));
++        }
++        if (mode === 'background') {
++          if (visibility === 'unknown') return err(appError('INTERNAL_ERROR', 'BROWSER_DOCUMENT_READINESS_UNVERIFIED', true));
++          return ok({ activated: false, tab_id: tab.id, visibility, focused, foreground_verified: false,
++            visible_ready: visibility === 'visible', cdp_ready: true, readiness_mode: mode, reason: null });
++        }
++        return ok({ activated: true, tab_id: tab.id, visibility, focused,
++          foreground_verified: false, visible_ready: visibility === 'visible',
++          reason: visibility === 'visible' ? null : 'Tab selected; visible document not verified',
++          ...(mode === 'visible' ? { cdp_ready: true, readiness_mode: mode } : {}) });
+       }, signal);
+       case 'set_files': return this.withTab(request, action, async (tab) => this.setFilesProtocol(tab.id, parameters, request.activeWorkspaceRoot, authorization, signal), signal);
+       case 'close_tab': return this.withTab(request, action, async (tab) => ok(await this.protocol.closeTab(tab.id, signal)), signal);
+@@ -205,17 +228,30 @@ export class BrowserCdpBackend implements CapabilityBackend {
+       canonicalFiles.push(canonical);
+     }
+ 
++    // CDP object handles belong to a single inspector connection.
++    // Keep resolution and upload on the same authorized, pinned tab channel.
++    if (this.protocol.openEventChannel === undefined) {
++      return err(appError('INTERNAL_ERROR', 'Browser CDP upload requires a persistent channel', true));
++    }
+     try {
+-      const documentResponse = await this.protocol.request(tabId, 'DOM.getDocument', {}, signal);
+-      const rootNodeId = readProtocolNodeId(documentResponse, 'root');
+-      if (rootNodeId === undefined) return err(appError('INTERNAL_ERROR', 'Browser DOM document response was invalid', true));
+-      const queryResponse = await this.protocol.request(tabId, 'DOM.querySelector', { nodeId: rootNodeId, selector }, signal);
+-      const nodeId = readProtocolNumber(queryResponse, 'nodeId');
+-      if (nodeId === undefined || nodeId <= 0) return err(appError('INVALID_INPUT', 'Browser file input selector did not match an element'));
+-      await this.protocol.request(tabId, 'DOM.setFileInputFiles', { files: canonicalFiles, nodeId }, signal);
+-      return ok({ files_set: true, tab_id: tabId, file_count: canonicalFiles.length });
++      const channel = await this.protocol.openEventChannel(tabId, () => undefined, () => undefined, signal);
++      try {
++        const expression = `(() => { const matches = document.querySelectorAll(${JSON.stringify(selector)}); const el = matches[0]; return matches.length === 1 && el instanceof HTMLInputElement && el.type === 'file' && !el.disabled && (${canonicalFiles.length} === 1 || el.multiple) ? el : null; })()`;
++        const response = await channel.request('Runtime.evaluate', { expression, returnByValue: false, awaitPromise: false }, signal);
++        if (!isRecord(response) || response.exceptionDetails !== undefined || !isRecord(response.result)) {
++          return err(appError('INVALID_INPUT', 'Browser file input selector could not be evaluated'));
++        }
++        const objectId = response.result.objectId;
++        if (typeof objectId !== 'string' || objectId.length === 0 || response.result.subtype !== 'node') {
++          return err(appError('INVALID_INPUT', 'Browser file input must match exactly one enabled file input with compatible multiplicity'));
++        }
++        await channel.request('DOM.setFileInputFiles', { files: canonicalFiles, objectId }, signal);
++        return ok({ files_set: true, tab_id: tabId, file_count: canonicalFiles.length });
++      } finally {
++        await channel.close();
++      }
+     } catch {
+-      return err(appError('INTERNAL_ERROR', 'Browser CDP file upload failed', true));
++      return err(appError('INTERNAL_ERROR', 'Browser CDP file upload failed; verify attachment before retrying', true));
+     }
+   }
+ 
+@@ -504,18 +540,6 @@ function readStringArray(value: Record<string, unknown>, key: string): string[]
+   return files.every((entry) => entry.length > 0 && entry.length <= 4096) ? files : undefined;
+ }
+ 
+-function readProtocolNumber(response: unknown, key: string): number | undefined {
+-  if (!isRecord(response) || !isRecord(response.result)) return undefined;
+-  const value = response.result[key];
+-  return typeof value === 'number' && Number.isInteger(value) ? value : undefined;
+-}
+-
+-function readProtocolNodeId(response: unknown, key: string): number | undefined {
+-  if (!isRecord(response) || !isRecord(response.result) || !isRecord(response.result[key])) return undefined;
+-  const nodeId = response.result[key].nodeId;
+-  return typeof nodeId === 'number' && Number.isInteger(nodeId) ? nodeId : undefined;
+-}
+-
+ async function canonicalDirectory(value: string): Promise<string | null> {
+   try {
+     const resolved = await realpath(path.resolve(value));
+diff --git a/packages/capabilities/src/browser-debug-stream.integration.test.ts b/packages/capabilities/src/browser-debug-stream.integration.test.ts
+index b7cb25f0..6b0aae1f 100644
+--- a/packages/capabilities/src/browser-debug-stream.integration.test.ts
++++ b/packages/capabilities/src/browser-debug-stream.integration.test.ts
+@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
+ import { createProcessTreeTerminator } from '@lnwjud/process';
+ import { BrowserCdpBackend, type BrowserCdpEventChannel } from './browser-cdp-backend.js';
+ import { NodeBrowserCdpProtocol } from './browser-cdp-protocol.js';
+-import { CAPABILITY_TASK_OWNER_METADATA_KEY } from './task-ownership.js';
++import { CAPABILITY_ACTIVE_WORKSPACE_ROOT_METADATA_KEY, CAPABILITY_TASK_OWNER_METADATA_KEY } from './task-ownership.js';
+ 
+ const executable = process.env.LNWJUD_REAL_BROWSER_TEST_EXECUTABLE;
+ 
+@@ -118,6 +118,63 @@ describe('installed browser retained observations', () => {
+   }, 45_000);
+ });
+ 
++
++describe('real browser file-input session regression', () => {
++  const uploadExecutable = executable ?? (process.platform === 'win32' ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' : undefined);
++  it.skipIf(uploadExecutable === undefined)('attaches exactly two fixture files to a hidden input on the intended isolated tab', async () => {
++    if (uploadExecutable === undefined) throw new Error('Browser executable is required');
++    const root = await mkdtemp(path.join(os.tmpdir(), 'lnwjud-upload-proof-'));
++    const profile = path.join(root, 'profile');
++    const files = [path.join(root, 'fixture-a.txt'), path.join(root, 'fixture-b.txt')];
++    await mkdir(profile);
++    await Promise.all([writeFile(files[0]!, 'fixture-alpha'), writeFile(files[1]!, 'fixture-beta')]);
++    const http = createServer((_request, response) => {
++      response.setHeader('content-type', 'text/html;charset=utf-8');
++      response.end('<!doctype html><title>Local upload fixture</title><input id="photos" type="file" multiple hidden><input id="single" type="file"><input class="duplicate" type="file"><input class="duplicate" type="file">');
++    });
++    const httpPort = await listen(http);
++    const probe = createServer();
++    const cdpPort = await listen(probe);
++    await closeServer(probe);
++    const browser = spawn(uploadExecutable, ['--headless=new', '--enable-automation', '--disable-background-networking', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, `--remote-debugging-port=${cdpPort}`, 'about:blank'], { shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: 'ignore' });
++    const protocol = new NodeBrowserCdpProtocol({ port: cdpPort, chromeExecutable: uploadExecutable });
++    const backend = new BrowserCdpBackend({ protocol });
++    let attestedTabId: string | null = null;
++    try {
++      await until(async () => (await protocol.status()).ready);
++      const first = await protocol.newTab(`http://127.0.0.1:${httpPort}/a`);
++      const identity = await protocol.request(first.id, 'Browser.getBrowserCommandLine', {});
++      if (!isRecord(identity) || !isRecord(identity.result) || !Array.isArray(identity.result.arguments)
++        || !identity.result.arguments.includes(`--user-data-dir=${profile}`) || !identity.result.arguments.includes(`--remote-debugging-port=${cdpPort}`)) throw new Error('Fixture browser identity not attested');
++      attestedTabId = first.id;
++      const second = await protocol.newTab(`http://127.0.0.1:${httpPort}/b`);
++      for (const tab of [first, second]) {
++        await until(async () => {
++          const value = await protocol.request(tab.id, 'Runtime.evaluate', { expression: "Boolean(document.querySelector('#photos'))", returnByValue: true });
++          return isRecord(value) && isRecord(value.result) && isRecord(value.result.result) && value.result.result.value === true;
++        });
++      }
++      const upload = (selector: string) => backend.execute({ action: 'set_files', tab_id: first.id, parameters: { selector, files }, metadata: { [CAPABILITY_ACTIVE_WORKSPACE_ROOT_METADATA_KEY]: root }, userConfirmed: true });
++      for (const selector of ['#missing', '#single', '.duplicate']) expect(await upload(selector)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
++      expect(await upload('#photos')).toMatchObject({ ok: true, value: { files_set: true, tab_id: first.id, file_count: 2 } });
++      const inspect = (tabId: string) => protocol.request(tabId, 'Runtime.evaluate', {
++        expression: "Promise.all(Array.from(document.querySelector('#photos').files, async f => ({name:f.name,content:await f.text()})))",
++        returnByValue: true, awaitPromise: true,
++      });
++      expect(await inspect(first.id)).toMatchObject({ result: { result: { value: [{ name: 'fixture-a.txt', content: 'fixture-alpha' }, { name: 'fixture-b.txt', content: 'fixture-beta' }] } } });
++      expect(await inspect(second.id)).toMatchObject({ result: { result: { value: [] } } });
++    } finally {
++      try {
++        await backend.close();
++      } finally {
++        try { await stopBrowser(browser, protocol, attestedTabId); }
++        finally { await closeServer(http); }
++      }
++      await rm(root, { recursive: true, force: true });
++    }
++  }, 45_000);
++});
++
+ function metadata(sessionId = 'real-browser-session'): Record<string, unknown> { return { [CAPABILITY_TASK_OWNER_METADATA_KEY]: { clientId: 'real-browser-fixture', sessionId, workspaceId: 'browser-fixture-workspace' } }; }
+ function start(tabId: string): Record<string, unknown> { return { action: 'debug_stream', tab_id: tabId, metadata: metadata(), parameters: { operation: 'start' } }; }
+ function read(streamId: string): Record<string, unknown> { return { action: 'debug_stream', metadata: metadata(), parameters: { operation: 'read', stream_id: streamId, limit: 1000, max_bytes: 1_048_576 } }; }
+diff --git a/packages/capabilities/src/windows-capability-bridge.ps1 b/packages/capabilities/src/windows-capability-bridge.ps1
+index 20059ce7..db054f16 100644
+--- a/packages/capabilities/src/windows-capability-bridge.ps1
++++ b/packages/capabilities/src/windows-capability-bridge.ps1
+@@ -262,13 +262,12 @@ function Invoke-WindowAction {
+       $hwnd = [IntPtr]([int64]$window.hwnd)
+       if ([bool]$window.minimized) { [void][LnwjudNative]::ShowWindow($hwnd, 9); Start-Sleep -Milliseconds 40 }
+       $requested = [LnwjudNative]::SetForegroundWindow($hwnd)
+-      Start-Sleep -Milliseconds 40
+-      $activated = ([LnwjudNative]::GetForegroundWindow().ToInt64() -eq $hwnd.ToInt64())
+-      if (-not $activated -and $requested) {
+-        Start-Sleep -Milliseconds 40
+-        [void][LnwjudNative]::SetForegroundWindow($hwnd)
+-        $activated = ([LnwjudNative]::GetForegroundWindow().ToInt64() -eq $hwnd.ToInt64())
++      $activated = $false
++      for ($attempt = 0; $attempt -lt 10; $attempt++) {
++        if ([LnwjudNative]::GetForegroundWindow().ToInt64() -eq $hwnd.ToInt64()) { $activated = $true; break }
++        Start-Sleep -Milliseconds 100
+       }
++      $activated = ([LnwjudNative]::GetForegroundWindow().ToInt64() -eq $hwnd.ToInt64())
+       $reason = if ($activated) { $null } else { 'Windows did not grant foreground activation' }
+       return [ordered]@{ activated = $activated; requested = [bool]$requested; window = $window; reason = $reason }
+     }
+diff --git a/packages/mcp-server/src/tool-registry.test.ts b/packages/mcp-server/src/tool-registry.test.ts
+index dd91c62b..ae495cab 100644
+--- a/packages/mcp-server/src/tool-registry.test.ts
++++ b/packages/mcp-server/src/tool-registry.test.ts
+@@ -27,6 +27,35 @@ afterEach(() => {
+ });
+ 
+ describe('MCP tool registry', () => {
++  it('reports the actual active workspace on a native window writer conflict and rejects foreign proofs', async () => {
++    const root = await mkdtemp(path.join(tmpdir(), 'lnwjud-window-writer-scope-'));
++    try {
++      const lease = new SqliteWorkspaceWriterLease(path.join(root, 'leases.sqlite'));
++      const execute = vi.fn(async () => ok({ restored: true }));
++      const registry = new ToolRegistry({ workspaceWriterLease: lease, capabilities: { execute } }, actor, {
++        sessionId: 'window-session',
++        profileProvider: () => permissionProfiles.full,
++        authorizationModeProvider: () => 'full_bypass',
++        activeWorkspaceScopeProvider: async () => ({ workspaceId: 'workspace-a', rootPath: root }),
++      });
++      const a = await lease.acquire('workspace-a', actor.clientId, 'window-session', 120);
++      const b = await lease.acquire('workspace-b', actor.clientId, 'window-session', 120);
++      expect(a.ok && b.ok).toBe(true);
++      if (!a.ok || !b.ok) return;
++      const input = { operation: 'restore', parameters: { hwnd: 123 }, userConfirmed: true };
++      const denied = await registry.invoke('window', { ...input, writerLease: b.value });
++      expect(denied).toMatchObject({ isError: true, structuredContent: { error: { code: 'CONFLICT', message: expect.stringContaining('workspaceId: workspace-a') } } });
++      expect(execute).not.toHaveBeenCalled();
++      expect(JSON.stringify(denied)).not.toContain(b.value.leaseToken);
++      expect((await registry.invoke('window', { ...input, writerLease: a.value })).isError).not.toBe(true);
++      expect(execute).toHaveBeenCalledTimes(1);
++      expect(await lease.release('workspace-a', actor.clientId, 'window-session', a.value)).toMatchObject({ ok: true });
++      expect(await lease.release('workspace-b', actor.clientId, 'window-session', b.value)).toMatchObject({ ok: true });
++    } finally {
++      await rm(root, { recursive: true, force: true });
++    }
++  }, 30_000);
++
+   it('prevents lease takeover while a previously unleased MCP mutation remains in flight', async () => {
+     const root = await mkdtemp(path.join(tmpdir(), 'lnwjud-mcp-unleased-race-'));
+     try {
+diff --git a/packages/mcp-server/src/tool-registry.ts b/packages/mcp-server/src/tool-registry.ts
+index 1d123837..96c60e17 100644
+--- a/packages/mcp-server/src/tool-registry.ts
++++ b/packages/mcp-server/src/tool-registry.ts
+@@ -700,8 +700,11 @@ export class ToolRegistry {
+           writerLease,
+         );
+         if (!admitted.ok) {
+-          await this.activity.end(callId, admitted.error.code, Date.now() - started, admitted.error.message);
+-          return mapError(admitted.error);
++          const error = admitted.error.code === 'CONFLICT'
++            ? appError('CONFLICT', `${admitted.error.message} (workspaceId: ${mutationFenceWorkspaceId}). Use the lease for this workspace; do not reuse a proof from another workspace.`, admitted.error.recoverable)
++            : admitted.error;
++          await this.activity.end(callId, error.code, Date.now() - started, error.message);
++          return mapError(error);
+         }
+         workspaceWriterLeaseEnd = admitted.value.required
+           ? startWorkspaceWriterLeaseHeartbeat(
+diff --git a/packages/mcp-server/src/tools/capability-tools.ts b/packages/mcp-server/src/tools/capability-tools.ts
+index 25a2d376..9226b25b 100644
+--- a/packages/mcp-server/src/tools/capability-tools.ts
++++ b/packages/mcp-server/src/tools/capability-tools.ts
+@@ -105,7 +105,7 @@ export function capabilityTools(context: McpToolContext, setOfMarksStore?: SetOf
+     }),
+     defineTool({
+       name: 'dom_cdp',
+-      description: 'Default for web-page DOM work inside managed Chrome. Call list_tabs first, select the exact returned tab_id by URL/title, and pass that tab_id to every query, click, type, navigate, evaluate, wait, screenshot, activate_tab, set_files, close, or steps call. Use activate_tab before crossing into native accessibility/input_event when foreground state matters. Use set_files for a browser file input instead of native dialog choreography; uploaded files remain subject to Active Project path policy. If no safe matching tab exists, call new_tab and use its returned ID. Target order and the OS-active tab are never ownership signals. Never navigate through the browser address bar with computer_use/accessibility/input_event. Protected ChatGPT tab mutations additionally require allow_protected_tab_action=true plus explicit user confirmation.',
++      description: 'Default for web-page DOM work inside managed Chrome. Call list_tabs first, select the exact returned tab_id by URL/title, and pass that tab_id to every query, click, type, navigate, evaluate, wait, screenshot, activate_tab, set_files, close, or steps call. For DOM-only work, activate_tab with parameters.readiness_mode=background checks CDP readiness without switching tabs. For tasks requiring a visible document, use parameters.readiness_mode=visible and stop on BROWSER_VISIBLE_SESSION_REQUIRED; ask the user to select the existing managed browser window instead of retrying activation. A visible document or activated tab does not verify Windows foreground ownership: independently confirm the exact native window is foreground before native accessibility/input_event actions. Never treat foreground_verified=false as native readiness. Use set_files for a browser file input instead of native dialog choreography; uploaded files remain subject to Active Project path policy. If no safe matching tab exists, call new_tab and use its returned ID. Target order and the OS-active tab are never ownership signals. Never navigate through the browser address bar with computer_use/accessibility/input_event. Protected ChatGPT tab mutations additionally require allow_protected_tab_action=true plus explicit user confirmation.',
+       permission: 'READ',
+       annotations: { readOnlyHint: false, destructiveHint: true },
+       inputSchema: domCdpCapabilitySchema,
+diff --git a/packages/mcp-server/src/tools/workspace-tools.ts b/packages/mcp-server/src/tools/workspace-tools.ts
+index e647b99d..1450d673 100644
+--- a/packages/mcp-server/src/tools/workspace-tools.ts
++++ b/packages/mcp-server/src/tools/workspace-tools.ts
+@@ -71,8 +71,11 @@ export function workspaceTools(context: McpToolContext): McpToolDefinition[] {
+       description: 'Release an owned workspace writer lease only when no fenced invocation is active.',
+       permission: 'WRITE', annotations: { readOnlyHint: false, destructiveHint: false },
+       inputSchema: workspaceWriterLeaseProofActionSchema,
+-      handler: async (input) => context.services.workspaceWriterLease === undefined ? missingService()
+-        : context.services.workspaceWriterLease.release(input.workspaceId, context.actor.clientId, context.actor.sessionId ?? context.actor.clientId, input.writerLease),
++      handler: async (input) => {
++        if (context.services.workspaceWriterLease === undefined) return missingService();
++        const released = await context.services.workspaceWriterLease.release(input.workspaceId, context.actor.clientId, context.actor.sessionId ?? context.actor.clientId, input.writerLease);
++        return released.ok ? ok({ released: true, workspaceId: input.workspaceId, generation: input.writerLease.generation }) : released;
++      },
+     }),
+     defineTool({
+       name: 'workspace_register',
+diff --git a/packages/mcp-server/src/workspace-writer-lease-registry.test.ts b/packages/mcp-server/src/workspace-writer-lease-registry.test.ts
+index 60466453..91dd64c4 100644
+--- a/packages/mcp-server/src/workspace-writer-lease-registry.test.ts
++++ b/packages/mcp-server/src/workspace-writer-lease-registry.test.ts
+@@ -52,7 +52,7 @@ async function fixture(): Promise<{
+ describe('workspace writer lease control through the registry', () => {
+   it('releases a freshly acquired proof through the control handler', async () => {
+     const f = await fixture();
+-    expect((await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).isError).not.toBe(true);
++    expect(await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).toMatchObject({ structuredContent: { released: true, workspaceId: 'workspace-a', generation: f.proof.generation } });
+     expect(await measure('inspect', () => f.lease.inspect('workspace-a'))).toMatchObject({ ok: true, value: { state: 'unleased' } });
+     expect(JSON.stringify(f.recorded)).not.toContain(f.proof.leaseToken);
+   });
+@@ -65,7 +65,7 @@ describe('workspace writer lease control through the registry', () => {
+     const expiresAt = renewed.structuredContent?.expiresAt as string;
+     expect(Date.parse(expiresAt)).toBeGreaterThan(Date.parse(f.proof.expiresAt));
+     expect(await measure('inspect-active', () => f.lease.inspect('workspace-a'))).toMatchObject({ ok: true, value: { state: 'active', expiresAt, activeCalls: 0 } });
+-    expect((await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).isError).not.toBe(true);
++    expect(await measure('release', () => f.owner.invoke('workspace_writer_lease_release', { workspaceId: 'workspace-a', writerLease: f.proof }))).toMatchObject({ structuredContent: { released: true, workspaceId: 'workspace-a', generation: f.proof.generation } });
+     expect(await measure('inspect-unleased', () => f.lease.inspect('workspace-a'))).toMatchObject({ ok: true, value: { state: 'unleased', activeCalls: 0 } });
+     expect(JSON.stringify(f.recorded)).not.toContain(f.proof.leaseToken);
+   });
