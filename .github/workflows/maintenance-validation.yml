@@ -34,7 +34,10 @@ jobs:
           $base = (Get-Content maintenance/cross-release/manifest.json -Raw | ConvertFrom-Json).comparisonTarget
           node maintenance/cross-release/check-upstream.mjs . $base
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git apply --reverse --check maintenance/cross-release/runtime-fixes.patch
+          # Verify canonical committed bytes, independent of Windows checkout EOL.
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git apply --cached --reverse --check maintenance/cross-release/runtime-fixes.patch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
